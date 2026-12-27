@@ -1,0 +1,21 @@
+# PCA for EVA's initialization: the pipeline's eva_pca/g14_ipcabs16k.yaml, unchanged.
+# run.sh replaces TASK with the task name.
+current_stage: eva_pca
+eva_pca:
+  hyperparams:
+    trainer:
+      kind: eva_pca_trainer
+    dataset:
+      kind: vtab1k_dataset
+      version: TASK
+      split: train800
+      transform: resize224bicubic_imagenetnorm
+    model:
+      kind: dinov2_model
+      identifier: dinov2_vitg14
+      split_qkv: true
+    pca_batch_size: 16384
+    pca_batch_size_head: 800
+    batch_size: 50
+    rank: 32
+    seed: 0

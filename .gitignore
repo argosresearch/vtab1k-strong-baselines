@@ -1,0 +1,9 @@
+.venv-*/
+vendor/
+data/
+runs/
+results/
+__pycache__/
+*.pyc
+.DS_Store
+supplementary.zip

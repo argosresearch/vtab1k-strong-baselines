@@ -1,0 +1,3 @@
+# Legacy packages (openai/CLIP, tensorboard 2.15, lightning 2.3) import pkg_resources,
+# which setuptools >= 82 removed.
+setuptools<81

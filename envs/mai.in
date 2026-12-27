@@ -1,0 +1,26 @@
+# Mai et al. pipeline
+torch==2.8.0
+torchvision==0.23.0
+timm==0.9.12
+numpy<2
+dotwiz
+pyyaml
+tabulate
+termcolor
+iopath
+scikit-learn
+pandas
+tqdm
+ftfy
+regex
+opencv-python-headless
+# imported by their data modules; their TFDS loaders are not used
+tensorflow-cpu==2.15.1
+tensorflow-addons==0.23.0
+tensorflow-datasets==4.9.6
+tensorflow-metadata==1.15.0
+importlib-resources
+pyarrow==16.1.0
+# openai/CLIP setup.py and tensorboard 2.15 import pkg_resources, which newer setuptools no longer ships
+setuptools<81
+clip @ git+https://github.com/openai/CLIP.git@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6

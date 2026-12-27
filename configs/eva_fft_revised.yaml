@@ -1,0 +1,55 @@
+# Revised FFT: g14_fft.yaml with a lower backbone grid and a head learning rate (the two marked lines).
+# run.sh replaces TASK with the task name.
+pipeline_id: fft_revised_TASK
+current_stage: prepare_tune
+prepare_tune:
+  next_stage: run_tune
+  processor:
+    kind: resolve_gridsearch_processor
+run_tune:
+  next_stage: prepare_eval
+  grid:
+    trainer:
+      kind: finetune_trainer
+    train_dataset:
+      kind: vtab1k_dataset
+      version: TASK
+      split: train800
+      transform: resize224bicubic_imagenetnorm
+    eval_dataset:
+      kind: vtab1k_dataset
+      version: TASK
+      split: val200
+      transform: resize224bicubic_imagenetnorm
+    model:
+      kind: dinov2_model
+      identifier: dinov2_vitg14
+      split_qkv: true
+    optim:
+      kind: adamw
+      weight_decay: 0.05
+      betas: [ 0.9, 0.999 ]
+      lr_scale_factor: 64
+      layerwise_lr_decay: 0.75
+    epochs: 30
+    lr: [ 1.5e-6, 5.0e-6, 1.5e-5, 5.0e-5, 5.0e-4 ]  # changed; peak rate is twice this (batch 32, lr_scale_factor 64)
+    headlr: [ tied, 3.0e-4, 1.0e-3 ]  # added; peak head rate, not rescaled; tied = the backbone rate
+    batch_size: 32
+    accumulation_steps: 2
+    schedule: warmup-cosine-10%
+    precision: bf16
+    seed: [ 0, 1, 2 ]
+prepare_eval:
+  next_stage: run_eval
+  processor:
+    kind: eval_gridsearch_processor
+    seeds: [ 0, 1, 2, 3, 4 ]
+    train_split: train800val200
+    eval_split: test
+run_eval:
+  next_stage: summarize
+summarize:
+  processor:
+    kind: summarize_gridsearch_processor
+    tune_stage_name: run_tune
+    eval_stage_name: run_eval

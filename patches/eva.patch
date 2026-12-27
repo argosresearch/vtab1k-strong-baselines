@@ -1,0 +1,185 @@
+diff --git a/src/main_trainer.py b/src/main_trainer.py
+index 51b6d2e..b468852 100644
+--- a/src/main_trainer.py
++++ b/src/main_trainer.py
+@@ -3,6 +3,7 @@ from argparse import ArgumentParser
+ from pathlib import Path
+ 
+ import kappaconfig as kc
++import torch
+ import yaml
+ 
+ from vtab.trainers import create_trainer
+@@ -48,6 +49,11 @@ def main(pipeline_config, static_config, devices, accelerator, num_workers):
+         num_workers=num_workers,
+     )
+     acc = trainer.train(hyperparams)
++    # save the eval logits and labels to <work_area>/logits/<run name>.pt
++    if hasattr(trainer, "eval_outputs"):
++        logits_uri = pipeline_uri.parent.parent / "logits" / f"{pipeline_uri.stem}.pt"
++        logits_uri.parent.mkdir(exist_ok=True)
++        torch.save(trainer.eval_outputs, logits_uri)
+     # add accuracy to top of pipeline_config
+     with open(pipeline_uri) as f:
+         pipeline_config = yaml.safe_load(f)
+diff --git a/src/vtab/adapters/eva_linear.py b/src/vtab/adapters/eva_linear.py
+index 6ead596..c75d1a9 100644
+--- a/src/vtab/adapters/eva_linear.py
++++ b/src/vtab/adapters/eva_linear.py
+@@ -68,7 +68,7 @@ class EvaLinear(nn.Linear):
+         self.num_components = num_components
+         self.pca_batch_size = pca_batch_size
+         self.pooling = pooling
+-        self.pca = _BufferedIncrementalPCA(n_components=num_components, batch_size=pca_batch_size)
++        self.pca = _GpuPCA(n_components=num_components, batch_size=pca_batch_size)
+ 
+     @classmethod
+     def convert(cls, module, num_components, pca_batch_size, pooling=None, exclude=None, abs_name=None):
+@@ -133,3 +133,50 @@ class EvaLinear(nn.Linear):
+             raise NotImplementedError
+         self.pca.partial_fit(pca_input)
+         return super().forward(x)
++
++
++class _GpuPCA:
++    """Exact PCA accumulated on the activation device (running sum and X^T X in float64, eigh at the end),
++    in place of sklearn's CPU IncrementalPCA (~3 h per task on CPU vs ~1 min on GPU)."""
++
++    def __init__(self, n_components, batch_size):
++        self.n_components = n_components
++        self.batch_size = batch_size
++        self.buffer_size = 0
++        self.n = 0
++        self.s = None
++        self.xx = None
++        self._fit = False
++
++    def partial_fit(self, x):
++        x = x.detach().double()
++        if self.s is None:
++            self.s = torch.zeros(x.shape[1], dtype=torch.float64, device=x.device)
++            self.xx = torch.zeros(x.shape[1], x.shape[1], dtype=torch.float64, device=x.device)
++        self.s += x.sum(0)
++        self.xx += x.T @ x
++        self.n += len(x)
++
++    def _finalize(self):
++        n = self.n
++        mean = self.s / n
++        cov = (self.xx - n * torch.outer(mean, mean)) / (n - 1)
++        ev, vec = torch.linalg.eigh(cov)
++        ev, vec = ev.flip(0).clamp_min(0), vec.flip(1)
++        k = min(self.n_components, len(ev))
++        f = lambda t: t.float().cpu().numpy()
++        self.components_ = f(vec[:, :k].T)
++        self.explained_variance_ = f(ev[:k])
++        self.explained_variance_ratio_ = f(ev[:k] / ev.sum().clamp_min(1e-30))
++        self.singular_values_ = f((ev[:k] * (n - 1)).sqrt())
++        self.mean_ = f(mean)
++        self.var_ = f(torch.diagonal(cov))
++        self.noise_variance_ = float(ev[k:].mean()) if len(ev) > k else 0.0
++        self.n_samples_seen_ = n
++        self._fit = True
++
++    def __getattr__(self, name):
++        if name.endswith("_") and not name.startswith("_") and not self.__dict__.get("_fit") and self.__dict__.get("n"):
++            self._finalize()
++            return getattr(self, name)
++        raise AttributeError(name)
+diff --git a/src/vtab/datasets/vtab1k_dataset.py b/src/vtab/datasets/vtab1k_dataset.py
+index 5942fb1..5a88b58 100644
+--- a/src/vtab/datasets/vtab1k_dataset.py
++++ b/src/vtab/datasets/vtab1k_dataset.py
+@@ -47,7 +47,7 @@ class Vtab1kDataset(VtabDataset):
+             if version is None:
+                 pass
+             elif version == "caltech101":
+-                assert len(self) == 6085
++                assert len(self) in (6084, 6085)
+             elif version == "cifar":
+                 assert len(self) == 10000
+             elif version == "clevr_count":
+diff --git a/src/vtab/optims/__init__.py b/src/vtab/optims/__init__.py
+index b342718..cad17d3 100644
+--- a/src/vtab/optims/__init__.py
++++ b/src/vtab/optims/__init__.py
+@@ -1,4 +1,4 @@
+-def create_optim(optim, model, lr, batch_size, schedule=None):
++def create_optim(optim, model, lr, batch_size, schedule=None, head_lr=None):
+     # scale lr by batchsize
+     lr_scale_factor = optim.pop("lr_scale_factor")
+     if batch_size != lr_scale_factor:
+@@ -15,6 +15,11 @@ def create_optim(optim, model, lr, batch_size, schedule=None):
+         layerwise_lr_decay=optim.pop("layerwise_lr_decay", None),
+         group_two_blocks=optim.pop("group_two_blocks", False),
+     )
++    # separate peak lr for the classifier head ("tied" = same as the backbone lr, as before)
++    if head_lr not in (None, "tied"):
++        for param_group in param_groups:
++            if param_group["name"].startswith("head."):
++                param_group["lr"] = head_lr
+ 
+     # create torch optim
+     from vtab.utils.factory import instantiate
+diff --git a/src/vtab/processors/resolve_gridsearch_processor.py b/src/vtab/processors/resolve_gridsearch_processor.py
+index e0528f0..93f9f15 100644
+--- a/src/vtab/processors/resolve_gridsearch_processor.py
++++ b/src/vtab/processors/resolve_gridsearch_processor.py
+@@ -61,8 +61,14 @@ class ResolveGridsearchProcessor(BaseProcessor):
+         # create dynamic_params (parameters that are varied)
+         dynamic_params = []
+         keys = grid.keys()
++        lr_scale = static_params.get("optim", {}).get("lr_scale_factor")
++        bs = static_params.get("batch_size")
+         for instance in product(*grid.values()):
+-            dynamic_params.append(dict(zip(keys, instance)))
++            param = dict(zip(keys, instance))
++            scaled_lr = param["lr"] * 64 / bs if ("lr" in param and bs and lr_scale and bs != lr_scale) else param.get("lr")
++            if "tied" in grid.get("headlr", ()) and isinstance(param.get("headlr"), (int, float)) and param["headlr"] == scaled_lr:
++                continue
++            dynamic_params.append(param)
+         # print
+         self.logger.info("-" * 50)
+         self.logger.info(f"dynamic parameters (len={len(dynamic_params)}):")
+diff --git a/src/vtab/runner.py b/src/vtab/runner.py
+index 2c9a6a1..8f6e1b2 100644
+--- a/src/vtab/runner.py
++++ b/src/vtab/runner.py
+@@ -34,12 +34,16 @@ class Runner:
+             work_yamls = self._fetch_yamls(self.work_area.root)
+             if len(work_yamls) == 0:
+                 waiting_yamls = self._fetch_yamls(self.work_area.waiting_area)
+-                if len(waiting_yamls) == 0:
++                running_yamls = self._fetch_yamls(self.work_area.running_area)
++                if len(waiting_yamls) == 0 and len(running_yamls) == 0:
+                     self.logger.info(
+                         f"no yamls in '{self.work_area.root.as_posix()}' or '{self.work_area.waiting_area}'"
+                         f" -> terminate"
+                     )
+                     break
++                elif len(running_yamls) > 0:
++                    sleep(5)
++                    continue
+                 else:
+                     # e.g. 5 tune runs but only 4 workers -> 3 workers have to wait for the last tune run to
+                     # finish before the eval runs are queued
+diff --git a/src/vtab/trainers/finetune_trainer.py b/src/vtab/trainers/finetune_trainer.py
+index c450721..a4e73af 100644
+--- a/src/vtab/trainers/finetune_trainer.py
++++ b/src/vtab/trainers/finetune_trainer.py
+@@ -61,6 +61,7 @@ class FinetuneTrainer(BaseTrainer):
+             optim=hyperparams.pop("optim"),
+             model=model,
+             lr=lr,
++            head_lr=hyperparams.pop("headlr", None),
+             batch_size=batch_size,
+             schedule=schedule,
+         )
+@@ -138,6 +139,7 @@ class FinetuneTrainer(BaseTrainer):
+                 ys.append(y.clone())
+         y_hat = torch.concat(y_hats)
+         y = torch.concat(ys)
++        self.eval_outputs = dict(logits=y_hat.float(), labels=y)
+         _, num_classes = y_hat.shape
+         acc = multiclass_accuracy(
+             preds=y_hat,

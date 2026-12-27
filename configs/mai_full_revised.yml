@@ -1,0 +1,4 @@
+# Revised FFT: method/full.yml plus a head learning rate.
+method_name: full_revised
+full: True
+head_lr: 0.001

@@ -1,0 +1,13 @@
+# EVA pipeline (also used for scratch.py, ensemble.py, tables.py and the data download)
+torch==2.8.0
+torchvision==0.23.0
+kappaconfig==1.0.31
+wandb==0.31.0
+einops==0.8.2
+scikit-learn==1.9.1
+torchmetrics==1.9.0
+pandas==3.0.6
+scipy
+pyyaml
+tqdm
+huggingface_hub

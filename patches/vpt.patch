@@ -1,0 +1,223 @@
+diff --git a/src/configs/config.py b/src/configs/config.py
+index f835a16..5247ee0 100644
+--- a/src/configs/config.py
++++ b/src/configs/config.py
+@@ -38,6 +38,7 @@ _C.MODEL.MODEL_ROOT = ""  # root folder for pretrained model weights
+ 
+ _C.MODEL.TYPE = "vit"
+ _C.MODEL.MLP_NUM = 0
++_C.MODEL.HEAD_INIT_STD = 0.0  # if > 0, the classifier head starts from a truncated normal with this std
+ 
+ _C.MODEL.LINEAR = CfgNode()
+ _C.MODEL.LINEAR.MLP_SIZES = []
+@@ -98,6 +99,7 @@ _C.SOLVER.PATIENCE = 300
+ _C.SOLVER.SCHEDULER = "cosine"
+ 
+ _C.SOLVER.BASE_LR = 0.01
++_C.SOLVER.HEAD_LR = 0.0  # if > 0, learning rate of the classifier head (adamw only)
+ _C.SOLVER.BIAS_MULTIPLIER = 1.              # for prompt + bias
+ 
+ _C.SOLVER.WARMUP_EPOCH = 5
+@@ -122,6 +124,8 @@ _C.DATA.MULTILABEL = False
+ _C.DATA.CLASS_WEIGHTS_TYPE = "none"
+ 
+ _C.DATA.CROPSIZE = 224  # or 384
++_C.DATA.IMG_MEAN = [0.485, 0.456, 0.406]
++_C.DATA.IMG_STD = [0.229, 0.224, 0.225]
+ 
+ _C.DATA.NO_TEST = False
+ _C.DATA.BATCH_SIZE = 32
+diff --git a/src/data/datasets/list_dataset.py b/src/data/datasets/list_dataset.py
+new file mode 100644
+index 0000000..35bd9a2
+--- /dev/null
++++ b/src/data/datasets/list_dataset.py
+@@ -0,0 +1,43 @@
++"""VTAB-1K from the preprocessed release (image folders + split lists), in place of TFDataset"""
++import os
++
++import numpy as np
++import torch
++import torch.nn.functional as F
++import torch.utils.data
++from PIL import Image
++
++SPLITS = {
++    "train": "train800.txt",
++    "val": "val200.txt",
++    "trainval": "train800val200.txt",
++    "test": "test.txt",
++}
++
++
++class ListDataset(torch.utils.data.Dataset):
++    def __init__(self, cfg, split):
++        self.cfg = cfg
++        self.name = cfg.DATA.NAME
++        root = os.path.join(cfg.DATA.DATAPATH, cfg.DATA.NAME.split("vtab-")[-1])
++        self.items = []
++        with open(os.path.join(root, SPLITS[split])) as f:
++            for line in f:
++                path, label = line.strip().rsplit(" ", 1)
++                self.items.append((os.path.join(root, path), int(label)))
++        self.img_mean = torch.tensor(cfg.DATA.IMG_MEAN).view(3, 1, 1)
++        self.img_std = torch.tensor(cfg.DATA.IMG_STD).view(3, 1, 1)
++
++    def get_class_weights(self, weight_type):
++        assert weight_type == "none"
++        return [1.0] * self.cfg.DATA.NUMBER_CLASSES
++
++    def __getitem__(self, index):
++        path, label = self.items[index]
++        # bilinear resize (half-pixel centres; TFDataset's TF1 resize has none), [0, 1], normalize
++        im = torch.from_numpy(np.array(Image.open(path).convert("RGB"))).permute(2, 0, 1).float()
++        im = F.interpolate(im[None], size=(self.cfg.DATA.CROPSIZE,) * 2, mode="bilinear", align_corners=False)[0] / 255.0
++        return {"image": (im - self.img_mean) / self.img_std, "label": label}
++
++    def __len__(self):
++        return len(self.items)
+diff --git a/src/data/loader.py b/src/data/loader.py
+index e95496b..c6b9181 100644
+--- a/src/data/loader.py
++++ b/src/data/loader.py
+@@ -27,7 +27,7 @@ def _construct_loader(cfg, split, batch_size, shuffle, drop_last):
+     # Construct the dataset
+     if dataset_name.startswith("vtab-"):
+         # import the tensorflow here only if needed
+-        from .datasets.tf_dataset import TFDataset
++        from .datasets.list_dataset import ListDataset as TFDataset
+         dataset = TFDataset(cfg, split)
+     else:
+         assert (
+diff --git a/src/engine/trainer.py b/src/engine/trainer.py
+index 1a0a96b..276c769 100644
+--- a/src/engine/trainer.py
++++ b/src/engine/trainer.py
+@@ -228,7 +228,7 @@ class Trainer():
+             # eval at each epoch for single gpu training
+             self.evaluator.update_iteration(epoch)
+             self.eval_classifier(val_loader, "val", epoch == total_epoch - 1)
+-            if test_loader is not None:
++            if test_loader is not None and epoch == total_epoch - 1:
+                 self.eval_classifier(
+                     test_loader, "test", epoch == total_epoch - 1)
+ 
+diff --git a/src/models/vit_backbones/vit.py b/src/models/vit_backbones/vit.py
+index 8f7c66f..3fb31c3 100644
+--- a/src/models/vit_backbones/vit.py
++++ b/src/models/vit_backbones/vit.py
+@@ -10,7 +10,6 @@ import logging
+ import math
+ 
+ from os.path import join as pjoin
+-from turtle import forward
+ 
+ import torch
+ import torch.nn as nn
+diff --git a/src/solver/optimizer.py b/src/solver/optimizer.py
+index fba985f..4e92a68 100644
+--- a/src/solver/optimizer.py
++++ b/src/solver/optimizer.py
+@@ -44,6 +44,12 @@ def make_optimizer(
+                 {'params': [p for n, p in params
+                             if any(nd in n for nd in no_decay)], 'weight_decay': 0.0}
+             ]
++            if train_params.HEAD_LR > 0:  # the classifier head gets its own parameter groups with this learning rate
++                head = {id(p) for n, p in params if n.startswith('head.')}
++                for group in optimizer_grouped_parameters[:]:
++                    optimizer_grouped_parameters.append(
++                        {**group, 'params': [p for p in group['params'] if id(p) in head], 'lr': train_params.HEAD_LR})
++                    group['params'] = [p for p in group['params'] if id(p) not in head]
+             optimizer = AdamW(
+                 optimizer_grouped_parameters,
+                 lr=train_params.BASE_LR,
+diff --git a/tune_vtab.py b/tune_vtab.py
+index 3808577..024ad62 100644
+--- a/tune_vtab.py
++++ b/tune_vtab.py
+@@ -2,6 +2,7 @@
+ """
+ major actions here for training VTAB datasets: use val200 to find best lr/wd, and retrain on train800val200, report results on test
+ """
++import gc
+ import glob
+ import numpy as np
+ import os
+@@ -95,7 +96,7 @@ def setup(args, lr, wd, final_runs, run_idx=None, seed=None):
+ 
+     if not final_runs:
+         cfg.RUN_N_TIMES = 1
+-        cfg.MODEL.SAVE_CKPT = False
++        cfg.MODEL.SAVE_CKPT = True
+         cfg.OUTPUT_DIR = cfg.OUTPUT_DIR + "_val"
+         lr = lr / 256 * cfg.DATA.BATCH_SIZE  # update lr based on the batchsize
+         cfg.SOLVER.BASE_LR = lr
+@@ -103,7 +104,7 @@ def setup(args, lr, wd, final_runs, run_idx=None, seed=None):
+ 
+     else:
+         cfg.RUN_N_TIMES = 5
+-        cfg.MODEL.SAVE_CKPT = False
++        cfg.MODEL.SAVE_CKPT = True
+         # find the best lr and best wd
+         files = glob.glob(f"{cfg.OUTPUT_DIR}_val/{cfg.DATA.NAME}/{cfg.DATA.FEATURE}/*/run1/eval_results.pth")
+         lr, wd = find_best_lrwd(files, cfg.DATA.NAME)
+@@ -177,6 +178,7 @@ def get_loaders(cfg, logger, final_runs=False):
+ 
+ def train(cfg, args, final_runs):
+     # clear up residual cache from previous runs
++    gc.collect()
+     if torch.cuda.is_available():
+         torch.cuda.empty_cache()
+     # main training / eval actions here
+@@ -195,6 +197,8 @@ def train(cfg, args, final_runs):
+         cfg, logger, final_runs)
+     logger.info("Constructing models...")
+     model, cur_device = build_model(cfg)
++    if cfg.MODEL.HEAD_INIT_STD > 0:
++        torch.nn.init.trunc_normal_(model.head.last_layer.weight, std=cfg.MODEL.HEAD_INIT_STD)
+ 
+     logger.info("Setting up Evalutator...")
+     evaluator = Evaluator()
+@@ -213,6 +217,8 @@ def train(cfg, args, final_runs):
+ 
+ 
+ def get_lrwd_range(args):
++    if args.lrs:
++        return args.lrs, args.wds
+ 
+     if args.train_type == "finetune":
+         lr_range = [0.001, 0.0001, 0.0005, 0.005]
+@@ -270,16 +276,21 @@ def main(args):
+     """main function to call from workflow"""
+     # tuning lr and wd first:
+     lr_range, wd_range = get_lrwd_range(args)
++    if args.stage == "refit":
++        lr_range = []
+ 
+     for lr in sorted(lr_range, reverse=True):
+         for wd in sorted(wd_range, reverse=True):
+             try:
+-                cfg = setup(args, lr, wd, final_runs=False)
++                cfg = setup(args, lr, wd, final_runs=False, seed=42)
+             except ValueError:
+                 # already ran
+                 continue
+             train(cfg, args, final_runs=False)
+ 
++    if args.stage == "tune":
++        return
++
+     # final run 5 times with fixed seed
+     random_seeds = [42, 44, 82, 100, 800]
+     for run_idx, seed in enumerate(random_seeds):
+@@ -293,5 +304,9 @@ def main(args):
+ 
+ 
+ if __name__ == '__main__':
+-    args = default_argument_parser().parse_args()
++    parser = default_argument_parser()
++    parser.add_argument("--lrs", type=float, nargs="+", help="base learning rates to search, instead of the grid of --train-type")
++    parser.add_argument("--wds", type=float, nargs="+", default=[0.01], help="weight decays to search with --lrs")
++    parser.add_argument("--stage", choices=["tune", "refit"], help="only the search or only the final runs (default: both)")
++    args = parser.parse_args()
+     main(args)

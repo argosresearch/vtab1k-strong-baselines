@@ -1,0 +1,94 @@
+diff --git a/data/list_dataset.py b/data/list_dataset.py
+new file mode 100644
+index 0000000..9d924a4
+--- /dev/null
++++ b/data/list_dataset.py
+@@ -0,0 +1,50 @@
++"""VTAB-1K from the preprocessed release (image folders + split lists), with the preprocessing of TFDataset"""
++import os
++
++import numpy as np
++import torch
++import torch.nn.functional as F
++import torch.utils.data
++from PIL import Image
++
++# dataset names of this repository -> folder names of the preprocessed release
++FOLDERS = {
++    "cifar100": "cifar",
++    "flowers102": "oxford_flowers102",
++    "pet": "oxford_iiit_pet",
++    "camelyon": "patch_camelyon",
++    "retinopathy": "diabetic_retinopathy",
++    "clevr_distance": "clevr_dist",
++    "dsprites_position": "dsprites_loc",
++    "dsprites_orientation": "dsprites_ori",
++    "smallnorb_azimuth": "smallnorb_azi",
++    "smallnorb_elevation": "smallnorb_ele",
++}
++SPLITS = {
++    "train": "train800.txt",
++    "val": "val200.txt",
++    "trainval": "train800val200.txt",
++    "test": "test.txt",
++}
++
++
++class ListDataset(torch.utils.data.Dataset):
++    def __init__(self, dataset, data_dir, split, mean, std):
++        root = os.path.join(data_dir, FOLDERS.get(dataset, dataset))
++        self.items = []
++        with open(os.path.join(root, SPLITS[split])) as f:
++            for line in f:
++                path, label = line.strip().rsplit(" ", 1)
++                self.items.append((os.path.join(root, path), int(label)))
++        self.img_mean = torch.tensor(mean).view(3, 1, 1)
++        self.img_std = torch.tensor(std).view(3, 1, 1)
++
++    def __getitem__(self, index):
++        path, label = self.items[index]
++        # as preprocess_fn and to_torch_imgs in tf_dataset.py: bilinear resize to 224, [0, 1], normalize
++        im = torch.from_numpy(np.array(Image.open(path).convert("RGB"))).permute(2, 0, 1).float()
++        im = F.interpolate(im[None], size=(224, 224), mode="bilinear", align_corners=False)[0] / 255.0
++        return (im - self.img_mean) / self.img_std, label
++
++    def __len__(self):
++        return len(self.items)
+diff --git a/data/vtab.py b/data/vtab.py
+index 640d9ad..f7332c1 100644
+--- a/data/vtab.py
++++ b/data/vtab.py
+@@ -2,7 +2,7 @@ from typing import Any
+ from torch.utils.data import DataLoader
+ from pytorch_lightning import LightningDataModule
+ 
+-from .tf_dataset import TFDataset
++from .list_dataset import ListDataset as TFDataset
+ from timm.data import (
+     IMAGENET_DEFAULT_MEAN,
+     IMAGENET_DEFAULT_STD,
+diff --git a/modeling/adaptermodel.py b/modeling/adaptermodel.py
+index 52bee7a..e777c1d 100644
+--- a/modeling/adaptermodel.py
++++ b/modeling/adaptermodel.py
+@@ -114,6 +114,20 @@ class AdapterModel(pl.LightningModule):
+             self.vit, self.cfg.train.optimizer.weight_decay, self.vit.no_weight_decay()
+         )
+ 
++        head_lr = self.cfg.train.get("head_lr", None)
++        if head_lr is not None:
++            # put the classifier head in its own parameter groups with learning rate head_lr
++            head = {id(p) for p in self.vit.head.parameters()}
++            parameters = [
++                {**group, "params": params, **lr}
++                for group in parameters
++                for params, lr in (
++                    ([p for p in group["params"] if id(p) not in head], {}),
++                    ([p for p in group["params"] if id(p) in head], {"lr": head_lr}),
++                )
++                if params
++            ]
++
+         optimizer = instantiate(self.cfg.train.optimizer, parameters)
+ 
+         scheduler = LinearWarmupCosineAnnealingLR(

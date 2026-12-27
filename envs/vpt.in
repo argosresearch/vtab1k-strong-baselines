@@ -1,0 +1,15 @@
+# VPT pipeline
+torch==2.8.0
+torchvision==0.23.0
+timm==0.4.12
+numpy<2
+pillow
+ml-collections
+fvcore
+iopath
+simplejson
+tabulate
+termcolor
+scikit-learn
+pandas
+tqdm

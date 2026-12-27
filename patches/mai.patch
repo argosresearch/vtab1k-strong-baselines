@@ -1,0 +1,24 @@
+diff --git a/experiment/build_model.py b/experiment/build_model.py
+index e980596..b74ddff 100644
+--- a/experiment/build_model.py
++++ b/experiment/build_model.py
+@@ -1,5 +1,3 @@
+-from tkinter.constants import RAISED
+-
+ import timm
+ import torch
+ from experiment.build_clip_zs_classifier import get_clip_proj, init_imagenet_clip
+@@ -82,6 +80,13 @@ def get_model(params):
+             else:
+                 parameter.requires_grad = False
+ 
++    if params.get('head_lr'):
++        # put the classifier head in its own parameter group with learning rate head_lr
++        head = {id(p) for n, p in model.named_parameters() if n.startswith('head.')}
++        tune_parameters = [{'params': [p for p in tune_parameters if id(p) not in head]},
++                           {'params': [p for p in tune_parameters if id(p) in head], 'lr': params.head_lr}]
++        logger.info(f'head lr {params.head_lr} for {len(head)} head tensors')
++
+     model_grad_params_no_head = log_model_info(model, logger)
+ 
+     model = model.cuda(device=params.device)
