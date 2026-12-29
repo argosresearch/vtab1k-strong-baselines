@@ -1,6 +1,8 @@
 # Low-Data Visual Adaptation with Strong Full Fine-Tuning and Ensembling Baselines
 
-Official code for reproducing our revised full fine-tuning (FFT), PEFT, scratch-network, and ensemble baselines on VTAB-1K across four published pipelines (`EVA`, `Mai et al.`, `Adapter+`, and `VPT`).
+[![arXiv](https://img.shields.io/badge/arXiv-2612.45329-b31b1b.svg)](https://arxiv.org/pdf/2612.45329)
+
+Official code for [Low-Data Visual Adaptation with Strong Full Fine-Tuning and Ensembling Baselines](https://arxiv.org/pdf/2612.45329), reproducing our revised full fine-tuning (FFT), PEFT, scratch-network, and ensemble baselines on VTAB-1K across four published pipelines (`EVA`, `Mai et al.`, `Adapter+`, and `VPT`).
 
 ![VTAB-1K Results Overview](assets/results.png)
 
@@ -48,3 +50,16 @@ Jobs run across all visible GPUs (`JOBS_PER_GPU=N` to run multiple jobs per GPU)
 ## Upstream code
 
 No upstream code is vendored here; `./run.sh setup` clones each repository at a pinned commit (`BenediktAlkin/vtab1k-pytorch` MIT, `visinf/adapter_plus` Apache-2.0, `KMnP/vpt` CC BY-NC 4.0, `OSU-MLB/ViT_PEFT_Vision` no license file).
+
+## Citation
+
+If you find this work or code useful, please cite:
+
+```bibtex
+@article{alsibassi2026lowdata,
+  title   = {Low-Data Visual Adaptation with Strong Full Fine-Tuning and Ensembling Baselines},
+  author  = {Hadi Alsibassi and Nawaf Ahmed and Hassan Ismail},
+  journal = {arXiv preprint arXiv:2612.45329},
+  year    = {2026}
+}
+```
